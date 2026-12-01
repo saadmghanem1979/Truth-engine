@@ -2,6 +2,7 @@ import streamlit as st
 from google import genai
 from google.genai import types, errors
 import time
+import requests
 import base64
 from pathlib import Path
 import docx
@@ -117,8 +118,10 @@ st.markdown("""
 API_KEY = st.secrets["GOOGLE_API_KEY"]
 client = genai.Client(api_key=API_KEY, http_options=types.HttpOptions(timeout=90000))  # 90 ثانية كحد أقصى
 
-# النموذج الأساسي ثم نموذج احتياطي (حصة منفصلة) إذا انتهت الحصة
-MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+# سلسلة النماذج: كل نموذج Gemini له حصة يومية مستقلة، وبعدها Groq كاحتياطي أخير
+GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+GROQ_MODEL = "openai/gpt-oss-120b"
+MAX_OUTPUT_TOKENS = 5000   # حد Groq المجاني 8000 توكن/دقيقة، فلازم الرد يفضل أقل من كده
 MAX_PER_SESSION = 5      # عدد التحليلات المسموح لكل زائر
 WINDOW_SECONDS = 600     # خلال كم ثانية (10 دقائق)
 
@@ -137,11 +140,37 @@ class QuotaExhausted(Exception):
 class ServiceBusy(Exception):
     pass
 
+def _groq_key():
+    try:
+        return st.secrets.get("GROQ_API_KEY", "")
+    except Exception:
+        return ""
+
+def _call_groq(question):
+    """Groq عبر واجهة OpenAI المتوافقة. يرفع errors.APIError-like عند 429 عبر RuntimeError برقم الكود."""
+    r = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={"Authorization": f"Bearer {_groq_key()}"},
+        json={
+            "model": GROQ_MODEL,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": f"الشبهة المطلوب تحليلها:\n{question}"},
+            ],
+            "max_completion_tokens": MAX_OUTPUT_TOKENS,
+            "reasoning_effort": "low",
+        },
+        timeout=90,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"groq:{r.status_code}")
+    return r.json()["choices"][0]["message"]["content"]
+
 @st.cache_data(ttl=86400, show_spinner=False, max_entries=500)
 def analyze(question: str):
-    """يحلل السؤال. الأسئلة المتكررة تُخزَّن 24 ساعة ولا تستهلك من الحصة. الأخطاء لا تُخزَّن."""
+    """يحلل السؤال بسلسلة نماذج. الأسئلة المتكررة تُخزَّن 24 ساعة ولا تستهلك من الحصة. الأخطاء لا تُخزَّن."""
     quota_hit = False
-    for name in MODELS:
+    for name in GEMINI_MODELS:
         try:
             resp = client.models.generate_content(
                 model=name,
@@ -153,10 +182,19 @@ def analyze(question: str):
         except errors.APIError as e:
             if e.code == 429:
                 quota_hit = True
-                continue
-            if e.code in (500, 503, 504):
-                continue
-            raise
+            continue  # أي خطأ في نموذج: جرب اللي بعده
+        except Exception:
+            continue
+    if _groq_key():
+        try:
+            text = _call_groq(question)
+            if text:
+                return text, GROQ_MODEL + " (Groq)"
+        except RuntimeError as e:
+            if str(e).endswith(":429"):
+                quota_hit = True
+        except Exception:
+            pass
     if quota_hit:
         raise QuotaExhausted()
     raise ServiceBusy()
@@ -254,6 +292,7 @@ if st.button("🚀 بدء التحليل المنهجي"):
             st.session_state["calls"].append(now)
 
             st.success("✅ اكتمل التحليل")
+            st.caption(f"النموذج الذي أجاب: {used_model}")
             st.info("ℹ️ هذه النسخة التجريبية تعتمد على معرفة النموذج فقط ولا تبحث في مصادر حية بعد. تحقق من أي اقتباس أو مرجع قبل الاعتماد عليه.")
 
             doc_file = generate_word_doc(question, text)
