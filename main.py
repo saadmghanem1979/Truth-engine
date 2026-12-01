@@ -1,5 +1,7 @@
 import streamlit as st
-import google.generativeai as genai
+from google import genai
+from google.genai import types, errors
+import time
 import docx
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Pt, RGBColor
@@ -63,7 +65,12 @@ st.markdown("""
 
 # 3. إعداد الذكاء الاصطناعي
 API_KEY = st.secrets["GOOGLE_API_KEY"]
-genai.configure(api_key=API_KEY)
+client = genai.Client(api_key=API_KEY, http_options=types.HttpOptions(timeout=90000))  # 90 ثانية كحد أقصى
+
+# النموذج الأساسي ثم نموذج احتياطي (حصة منفصلة) إذا انتهت الحصة
+MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+MAX_PER_SESSION = 5      # عدد التحليلات المسموح لكل زائر
+WINDOW_SECONDS = 600     # خلال كم ثانية (10 دقائق)
 
 system_prompt = """أنت محرك بحث عن الحقيقة متخصص في تحليل الشبهات المتعلقة بالإسلام.
 لا تفترض النتيجة مسبقاً، بل اتبع الخطوات الـ 11 بصرامة:
@@ -72,7 +79,37 @@ system_prompt = """أنت محرك بحث عن الحقيقة متخصص في ت
 
 ممنوع اختلاق أي مصدر. مسموح لك تماماً بقول "لا نعرف" أو "الأدلة غير كافية" عند الحاجة.
 """
-model = genai.GenerativeModel("gemini-3.8-flash")
+
+
+class QuotaExhausted(Exception):
+    pass
+
+class ServiceBusy(Exception):
+    pass
+
+@st.cache_data(ttl=86400, show_spinner=False, max_entries=500)
+def analyze(question: str):
+    """يحلل السؤال. الأسئلة المتكررة تُخزَّن 24 ساعة ولا تستهلك من الحصة. الأخطاء لا تُخزَّن."""
+    quota_hit = False
+    for name in MODELS:
+        try:
+            resp = client.models.generate_content(
+                model=name,
+                contents=f"الشبهة المطلوب تحليلها:\n{question}",
+                config=types.GenerateContentConfig(system_instruction=system_prompt),
+            )
+            if resp.text:
+                return resp.text, name
+        except errors.APIError as e:
+            if e.code == 429:
+                quota_hit = True
+                continue
+            if e.code in (500, 503, 504):
+                continue
+            raise
+    if quota_hit:
+        raise QuotaExhausted()
+    raise ServiceBusy()
 
 # دالة إنشاء ملف الوورد في الذاكرة
 def generate_word_doc(query, text):
@@ -122,16 +159,11 @@ def generate_word_doc(query, text):
     doc_io.seek(0)
     return doc_io
 
-# 4. الشريط الجانبي (مكتبة الكتب)
-# 4. الشريط الجانبي (مكتبة الكتب)
-# 4. الشريط الجانبي (مكتبة الكتب)
+# 4. الشريط الجانبي
 with st.sidebar:
-    st.image("logo.jpg.jpeg", width=200)    
+    st.image("logo.jpg.jpeg", width=200)
     st.header("📚 مكتبة الردود والشبهات")
-    st.write("مكتبة رقمية لتحميل أحدث الكتب والأبحاث.")
-    st.markdown("---")
-    st.download_button(label="📥 تحميل كتاب: حصون العقيدة (PDF)", data="ملف تجريبي", file_name="book1.pdf", mime="application/pdf")
-    st.download_button(label="📥 تحميل كتاب: التفكير الناقد (PDF)", data="ملف تجريبي", file_name="book2.pdf", mime="application/pdf")
+    st.write("المكتبة المعرفية قيد الإنشاء، وستُضاف الكتب والمصادر هنا قريباً.")
 
 # 5. الواجهة الرئيسية
 st.title("⚖️ محرك البحث عن الحقيقة")
@@ -141,30 +173,41 @@ st.write("أدخل الشبهة أو السؤال الذي تود تحليله �
 user_input = st.text_area("الشبهة / السؤال:", height=100, placeholder="اكتب الشبهة هنا...")
 
 if st.button("🚀 بدء التحليل المنهجي"):
-    if user_input.strip():
-        with st.spinner('جاري فحص المصادر وتطبيق منهجية الـ 11 خطوة... لحظات من فضلك ⏳'):
-            try:
-                full_prompt = f"{system_prompt}\n\n{'-'*50}\nالشبهة المطلوب تحليلها:\n{user_input}"
-                response = model.generate_content(full_prompt)
-                
-                st.success("✅ اكتمل التحليل بنجاح!")
-                
-                # إنشاء ملف الوورد في الخلفية
-                doc_file = generate_word_doc(user_input, response.text)
-                
-                # زر التحميل بصيغة Word
-                st.download_button(
-                    label="💾 حفظ التقرير كملف Word احترافي",
-                    data=doc_file,
-                    file_name="Truth_Report.docx",
-                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                )
-                
-                # عرض النتيجة على الشاشة
-                st.markdown("---")
-                st.markdown(response.text)
-                
-            except Exception as e:
-                st.error(f"حدث خطأ أثناء الاتصال: {e}")
-    else:
+    question = " ".join(user_input.split())
+    now = time.time()
+    recent = [t for t in st.session_state.get("calls", []) if now - t < WINDOW_SECONDS]
+    st.session_state["calls"] = recent
+
+    if not question:
         st.warning("⚠️ يرجى إدخال الشبهة أولاً قبل الضغط على زر التحليل.")
+    elif len(question) > 3000:
+        st.warning("⚠️ النص طويل جداً. يرجى اختصاره إلى أقل من 3000 حرف.")
+    elif len(recent) >= MAX_PER_SESSION:
+        wait_min = int((WINDOW_SECONDS - (now - min(recent))) / 60) + 1
+        st.warning(f"⏳ وصلت للحد المسموح ({MAX_PER_SESSION} تحليلات كل 10 دقائق). حاول بعد {wait_min} دقيقة تقريباً.")
+    else:
+        try:
+            with st.spinner("جاري التحليل المنهجي بخطواته الـ 11... قد يستغرق دقيقة ⏳"):
+                text, used_model = analyze(question)
+            st.session_state["calls"].append(now)
+
+            st.success("✅ اكتمل التحليل")
+            st.info("ℹ️ هذه النسخة التجريبية تعتمد على معرفة النموذج فقط ولا تبحث في مصادر حية بعد. تحقق من أي اقتباس أو مرجع قبل الاعتماد عليه.")
+
+            doc_file = generate_word_doc(question, text)
+            st.download_button(
+                label="💾 حفظ التقرير كملف Word احترافي",
+                data=doc_file,
+                file_name="Truth_Report.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+            st.markdown("---")
+            st.markdown(text)
+        except QuotaExhausted:
+            st.error("⚠️ الحصة المجانية للخدمة انتهت لهذا اليوم. حاول مرة أخرى لاحقاً (تتجدد الحصة يومياً).")
+        except ServiceBusy:
+            st.error("⚠️ الخدمة مشغولة حالياً. حاول مرة أخرى بعد دقيقة.")
+        except Exception as e:
+            st.error("⚠️ حدث خطأ غير متوقع أثناء الاتصال. حاول مرة أخرى بعد قليل.")
+            with st.expander("تفاصيل فنية"):
+                st.code(type(e).__name__ + ": " + str(e)[:300])
