@@ -291,19 +291,12 @@ if st.button("🚀 بدء التحليل المنهجي"):
                 text, used_model = analyze(question)
             st.session_state["calls"].append(now)
 
-            st.success("✅ اكتمل التحليل")
-            st.caption(f"النموذج الذي أجاب: {used_model}")
-            st.info("ℹ️ هذه النسخة التجريبية تعتمد على معرفة النموذج فقط ولا تبحث في مصادر حية بعد. تحقق من أي اقتباس أو مرجع قبل الاعتماد عليه.")
-
-            doc_file = generate_word_doc(question, text)
-            st.download_button(
-                label="💾 حفظ التقرير كملف Word احترافي",
-                data=doc_file,
-                file_name="Truth_Report.docx",
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            )
-            st.markdown("---")
-            st.markdown(text)
+            st.session_state["result"] = {
+                "question": question,
+                "text": text,
+                "model": used_model,
+                "docx": generate_word_doc(question, text).getvalue(),
+            }
         except QuotaExhausted:
             st.error("⚠️ الحصة المجانية للخدمة انتهت لهذا اليوم. حاول مرة أخرى لاحقاً (تتجدد الحصة يومياً).")
         except ServiceBusy:
@@ -312,3 +305,19 @@ if st.button("🚀 بدء التحليل المنهجي"):
             st.error("⚠️ حدث خطأ غير متوقع أثناء الاتصال. حاول مرة أخرى بعد قليل.")
             with st.expander("تفاصيل فنية"):
                 st.code(type(e).__name__ + ": " + str(e)[:300])
+
+# عرض آخر نتيجة من session_state حتى لا تختفي عند الضغط على زر التحميل
+res = st.session_state.get("result")
+if res:
+    st.success("✅ اكتمل التحليل")
+    st.caption(f"النموذج الذي أجاب: {res['model']}")
+    st.info("ℹ️ هذه النسخة التجريبية تعتمد على معرفة النموذج فقط ولا تبحث في مصادر حية بعد. تحقق من أي اقتباس أو مرجع قبل الاعتماد عليه.")
+    st.download_button(
+        label="💾 حفظ التقرير كملف Word احترافي",
+        data=res["docx"],
+        file_name="Truth_Report.docx",
+        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        key="dl_word",
+    )
+    st.markdown("---")
+    st.markdown(res["text"])
