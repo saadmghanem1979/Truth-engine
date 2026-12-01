@@ -1,16 +1,21 @@
 import streamlit as st
-import google.generativeai as genai
+from google import genai
+from google.genai import types, errors
+import time
+import base64
+from pathlib import Path
 import docx
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Pt, RGBColor
 import io
 
 # 1. إعدادات الصفحة (يجب أن تكون في السطر الأول)
-st.set_page_config(page_title="محرك البحث عن الحقيقة", page_icon="⚖️", layout="wide")
+st.set_page_config(page_title="محرك البحث عن الحقيقة", page_icon="⚖️", layout="centered", initial_sidebar_state="collapsed")
 
 # 2. تصميم CSS فاخر (Typography وزخارف بصرية)
 st.markdown("""
     <style>
+    [data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"] { display: none; }
     @import url('https://fonts.googleapis.com/css2?family=Amiri:wght@400;700&family=Tajawal:wght@400;500;700&display=swap');
     
     /* إعدادات الخلفية والخطوط الأساسية */
@@ -58,12 +63,64 @@ st.markdown("""
         border-color: #b8860b;
         box-shadow: 0 0 5px rgba(184, 134, 11, 0.5);
     }
+
+    /* ===== الغلاف (Hero) ===== */
+    .block-container { max-width: 900px; padding-top: 4rem; }
+    .hero {
+        background-color: #0b1f4d;
+        background-image:
+            linear-gradient(180deg, rgba(11,31,77,0.55), rgba(11,31,77,0.95)),
+            url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='80' viewBox='0 0 80 80'%3E%3Cg fill='none' stroke='%23b8860b' stroke-opacity='0.35' stroke-width='1'%3E%3Crect x='20' y='20' width='40' height='40'/%3E%3Crect x='20' y='20' width='40' height='40' transform='rotate(45 40 40)'/%3E%3Ccircle cx='40' cy='40' r='6'/%3E%3C/g%3E%3C/svg%3E");
+        border: 2px solid #b8860b;
+        border-radius: 18px;
+        padding: 28px 20px 24px 20px;
+        text-align: center;
+        box-shadow: 0 6px 18px rgba(0,0,0,0.25);
+        margin-bottom: 18px;
+    }
+    .hero img {
+        width: 100%; max-width: 380px; height: auto;
+        border-radius: 14px; border: 1px solid #b8860b;
+        box-shadow: 0 0 22px rgba(218,165,32,0.35);
+    }
+    .hero h1 {
+        font-family: 'Amiri', serif !important;
+        color: #f3d27a !important;
+        font-size: 2.6rem; margin: 14px 0 4px 0; padding: 0; line-height: 1.3;
+    }
+    .hero .author {
+        color: #ffffff; font-size: 1.3rem; font-weight: 700;
+        font-family: 'Amiri', serif; margin: 0 0 6px 0;
+    }
+    .hero .author span { color: #daa520; }
+    .hero .tagline { color: #cbd5e1; font-size: 1.05rem; margin: 0; }
+
+    .stButton>button p, .stButton>button span, [data-testid="stBaseButton-secondary"] p { color: #ffffff !important; }
+    [data-testid="stButton"] { width: 100%; }
+    [data-testid="stButton"] button { width: 100%; }
+
+    /* ===== الموبايل ===== */
+    @media (max-width: 640px) {
+        .block-container { padding-left: 0.8rem; padding-right: 0.8rem; padding-top: 3.5rem; }
+        .hero { padding: 18px 12px 16px 12px; border-radius: 14px; }
+        .hero img { max-width: 78%; }
+        .hero h1 { font-size: 1.7rem; }
+        .hero .author { font-size: 1.1rem; }
+        .hero .tagline { font-size: 0.95rem; }
+        .stButton>button { font-size: 16px; padding: 10px 12px; }
+        .stTextArea textarea { font-size: 16px; }
+    }
     </style>
 """, unsafe_allow_html=True)
 
 # 3. إعداد الذكاء الاصطناعي
 API_KEY = st.secrets["GOOGLE_API_KEY"]
-genai.configure(api_key=API_KEY)
+client = genai.Client(api_key=API_KEY, http_options=types.HttpOptions(timeout=90000))  # 90 ثانية كحد أقصى
+
+# النموذج الأساسي ثم نموذج احتياطي (حصة منفصلة) إذا انتهت الحصة
+MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+MAX_PER_SESSION = 5      # عدد التحليلات المسموح لكل زائر
+WINDOW_SECONDS = 600     # خلال كم ثانية (10 دقائق)
 
 system_prompt = """أنت محرك بحث عن الحقيقة متخصص في تحليل الشبهات المتعلقة بالإسلام.
 لا تفترض النتيجة مسبقاً، بل اتبع الخطوات الـ 11 بصرامة:
@@ -72,7 +129,37 @@ system_prompt = """أنت محرك بحث عن الحقيقة متخصص في ت
 
 ممنوع اختلاق أي مصدر. مسموح لك تماماً بقول "لا نعرف" أو "الأدلة غير كافية" عند الحاجة.
 """
-model = genai.GenerativeModel("gemini-3.8-flash")
+
+
+class QuotaExhausted(Exception):
+    pass
+
+class ServiceBusy(Exception):
+    pass
+
+@st.cache_data(ttl=86400, show_spinner=False, max_entries=500)
+def analyze(question: str):
+    """يحلل السؤال. الأسئلة المتكررة تُخزَّن 24 ساعة ولا تستهلك من الحصة. الأخطاء لا تُخزَّن."""
+    quota_hit = False
+    for name in MODELS:
+        try:
+            resp = client.models.generate_content(
+                model=name,
+                contents=f"الشبهة المطلوب تحليلها:\n{question}",
+                config=types.GenerateContentConfig(system_instruction=system_prompt),
+            )
+            if resp.text:
+                return resp.text, name
+        except errors.APIError as e:
+            if e.code == 429:
+                quota_hit = True
+                continue
+            if e.code in (500, 503, 504):
+                continue
+            raise
+    if quota_hit:
+        raise QuotaExhausted()
+    raise ServiceBusy()
 
 # دالة إنشاء ملف الوورد في الذاكرة
 def generate_word_doc(query, text):
@@ -122,49 +209,67 @@ def generate_word_doc(query, text):
     doc_io.seek(0)
     return doc_io
 
-# 4. الشريط الجانبي (مكتبة الكتب)
-# 4. الشريط الجانبي (مكتبة الكتب)
-# 4. الشريط الجانبي (مكتبة الكتب)
-with st.sidebar:
-    st.image("logo.jpg.jpeg", width=200)    
-    st.header("📚 مكتبة الردود والشبهات")
-    st.write("مكتبة رقمية لتحميل أحدث الكتب والأبحاث.")
-    st.markdown("---")
-    st.download_button(label="📥 تحميل كتاب: حصون العقيدة (PDF)", data="ملف تجريبي", file_name="book1.pdf", mime="application/pdf")
-    st.download_button(label="📥 تحميل كتاب: التفكير الناقد (PDF)", data="ملف تجريبي", file_name="book2.pdf", mime="application/pdf")
-
 # 5. الواجهة الرئيسية
-st.title("⚖️ محرك البحث عن الحقيقة")
-st.markdown("### 🧠 نظام ذكاء اصطناعي للتحليل المنهجي الدقيق")
+def _logo_b64():
+    try:
+        return base64.b64encode((Path(__file__).parent / "logo.jpg.jpeg").read_bytes()).decode()
+    except Exception:
+        return ""
 
+_logo = _logo_b64()
+_img = f'<img src="data:image/jpeg;base64,{_logo}" alt="شعار محرك البحث عن الحقيقة">' if _logo else ""
+st.markdown(
+    f"""
+    <div class="hero">
+        {_img}
+        <h1>⚖️ محرك البحث عن الحقيقة</h1>
+        <p class="author"><span>✦</span> دكتور سعد غانم <span>✦</span></p>
+        <p class="tagline">🧠 نظام ذكاء اصطناعي للتحليل المنهجي الدقيق</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+st.caption("📚 المكتبة المعرفية (الكتب والمصادر) قيد الإنشاء وستُضاف قريباً.")
 st.write("أدخل الشبهة أو السؤال الذي تود تحليله منهجياً في الصندوق أدناه:")
 user_input = st.text_area("الشبهة / السؤال:", height=100, placeholder="اكتب الشبهة هنا...")
 
 if st.button("🚀 بدء التحليل المنهجي"):
-    if user_input.strip():
-        with st.spinner('جاري فحص المصادر وتطبيق منهجية الـ 11 خطوة... لحظات من فضلك ⏳'):
-            try:
-                full_prompt = f"{system_prompt}\n\n{'-'*50}\nالشبهة المطلوب تحليلها:\n{user_input}"
-                response = model.generate_content(full_prompt)
-                
-                st.success("✅ اكتمل التحليل بنجاح!")
-                
-                # إنشاء ملف الوورد في الخلفية
-                doc_file = generate_word_doc(user_input, response.text)
-                
-                # زر التحميل بصيغة Word
-                st.download_button(
-                    label="💾 حفظ التقرير كملف Word احترافي",
-                    data=doc_file,
-                    file_name="Truth_Report.docx",
-                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                )
-                
-                # عرض النتيجة على الشاشة
-                st.markdown("---")
-                st.markdown(response.text)
-                
-            except Exception as e:
-                st.error(f"حدث خطأ أثناء الاتصال: {e}")
-    else:
+    question = " ".join(user_input.split())
+    now = time.time()
+    recent = [t for t in st.session_state.get("calls", []) if now - t < WINDOW_SECONDS]
+    st.session_state["calls"] = recent
+
+    if not question:
         st.warning("⚠️ يرجى إدخال الشبهة أولاً قبل الضغط على زر التحليل.")
+    elif len(question) > 3000:
+        st.warning("⚠️ النص طويل جداً. يرجى اختصاره إلى أقل من 3000 حرف.")
+    elif len(recent) >= MAX_PER_SESSION:
+        wait_min = int((WINDOW_SECONDS - (now - min(recent))) / 60) + 1
+        st.warning(f"⏳ وصلت للحد المسموح ({MAX_PER_SESSION} تحليلات كل 10 دقائق). حاول بعد {wait_min} دقيقة تقريباً.")
+    else:
+        try:
+            with st.spinner("جاري التحليل المنهجي بخطواته الـ 11... قد يستغرق دقيقة ⏳"):
+                text, used_model = analyze(question)
+            st.session_state["calls"].append(now)
+
+            st.success("✅ اكتمل التحليل")
+            st.info("ℹ️ هذه النسخة التجريبية تعتمد على معرفة النموذج فقط ولا تبحث في مصادر حية بعد. تحقق من أي اقتباس أو مرجع قبل الاعتماد عليه.")
+
+            doc_file = generate_word_doc(question, text)
+            st.download_button(
+                label="💾 حفظ التقرير كملف Word احترافي",
+                data=doc_file,
+                file_name="Truth_Report.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+            st.markdown("---")
+            st.markdown(text)
+        except QuotaExhausted:
+            st.error("⚠️ الحصة المجانية للخدمة انتهت لهذا اليوم. حاول مرة أخرى لاحقاً (تتجدد الحصة يومياً).")
+        except ServiceBusy:
+            st.error("⚠️ الخدمة مشغولة حالياً. حاول مرة أخرى بعد دقيقة.")
+        except Exception as e:
+            st.error("⚠️ حدث خطأ غير متوقع أثناء الاتصال. حاول مرة أخرى بعد قليل.")
+            with st.expander("تفاصيل فنية"):
+                st.code(type(e).__name__ + ": " + str(e)[:300])
